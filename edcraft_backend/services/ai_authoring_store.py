@@ -44,6 +44,7 @@ from edcraft_backend.schemas.ai_authoring import (
     DistractorCount,
     GenerationMetadata,
 )
+from edcraft_backend.services.ai_domains import READ_ONLY_DOMAIN_DETAIL, supports_domain
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,7 @@ class ApprovalRecord(BaseModel):
     reviewer: str
     note: str | None = None
     decided_at: datetime
+    wording_reviewed: bool = False
 
 
 class StoredJob(BaseModel):
@@ -539,6 +541,11 @@ def completed_job(
     return updated, artifact_bytes, report.model_dump_json().encode()
 
 
+def requires_wording_review(artifact: ValidatedTemplateArtifact | None) -> bool:
+    """Opt in only for artifact formats that require a wording attestation."""
+    return getattr(artifact, "requires_wording_review", False) is True
+
+
 def verify_evidence(
     job: StoredJob,
     read_artifact: Callable[[], bytes],
@@ -548,10 +555,13 @@ def verify_evidence(
     expected_artifact_sha256: str | None = None,
 ) -> AuthoringEvidence:
     """Check the artifact, report and approval for the requested use."""
+    supported = supports_domain(job.request.domain)
     if requirement in {
         EvidenceRequirement.REUSABLE,
         EvidenceRequirement.APPROVED,
     }:
+        if not supported:
+            raise AuthoringConflict(READ_ONLY_DOMAIN_DETAIL)
         _require_reusable_state(job)
     expected = expected_artifact_sha256 or job.artifact_sha256
     if job.artifact_id is None or job.artifact_sha256 is None:
@@ -567,8 +577,11 @@ def verify_evidence(
             "The stored artifact failed its integrity check; refresh the review."
         )
     try:
-        domain = create_domain(job.request.domain)
-        artifact = load_artifact(domain, artifact_bytes)
+        artifact = (
+            load_artifact(create_domain(job.request.domain), artifact_bytes)
+            if supported
+            else ValidatedTemplateArtifact.model_validate_json(artifact_bytes)
+        )
     except (ValidationError, ValueError) as exc:
         raise AuthoringConflict("The stored artifact is not usable.") from exc
     if artifact.artifact_id != job.artifact_id:
@@ -587,6 +600,7 @@ def verify_evidence(
         approval is None
         or approval.decision != "approved"
         or approval.artifact_sha256 != expected
+        or (requires_wording_review(artifact) and not approval.wording_reviewed)
     ):
         raise AuthoringConflict(
             "The exact artifact must remain approved while generating questions."

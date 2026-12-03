@@ -17,9 +17,8 @@ from typing import Any
 import httpx
 from edcraft_engine.question_generator.question_generator import QuestionGenerator
 from edcraft_engine.static_analyser import StaticAnalyser
-from input_gen import generate
-
 from handlers import JobHandlers
+from input_gen import generate
 
 logging.basicConfig(
     level=logging.INFO,

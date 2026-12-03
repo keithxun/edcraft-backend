@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import AsyncGenerator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,12 +21,16 @@ from edcraft_validator.application.authoring_api import (
     run_authoring_job_sync,
 )
 from edcraft_validator.application.authoring_contracts import AuthoringProgress
+from edcraft_validator.application.template_workflow import TemplateApplication
+from edcraft_validator.domains.chemistry.authored_tasks import AtomCountTask
 from edcraft_validator.domains.domain_registry import register_domain, unregister_domain
 from edcraft_validator.domains.math.math_schemas import MathQuestionInstance
+from edcraft_validator.domains.physics.authored_tasks import QuantitativeTask
 from edcraft_validator.llm.llm_contracts import (
     PlannedGenerationResponse,
     StructuredGenerationRequest,
 )
+from edcraft_validator.validation.validation_contracts import GenerationWorkerUnavailable
 from httpx import ASGITransport, AsyncClient
 
 from edcraft_backend.config.settings import (
@@ -43,9 +48,11 @@ from edcraft_backend.schemas.ai_authoring import (
     GenerateRequest,
     SubmitAuthoringJobRequest,
 )
+from edcraft_backend.services import ai_authoring_service
 from edcraft_backend.services.ai_authoring_lifecycle import AdmissionLease
 from edcraft_backend.services.ai_authoring_service import AiAuthoringService
 from edcraft_backend.services.ai_authoring_store import (
+    ApprovalRecord,
     AuthoringRequestRecord,
     AuthoringStore,
     StoredJob,
@@ -54,6 +61,8 @@ from edcraft_backend.services.ai_domains import ENABLED_DOMAINS_ENV
 from tests.ai_authoring_helpers import (
     StaticExecutor,
     StubDomain,
+    StubQuestion,
+    StubValidatedTemplate,
     make_checked_report,
     make_math_checked_report,
     make_needs_review_report,
@@ -61,6 +70,8 @@ from tests.ai_authoring_helpers import (
     run_scripted_math_pipeline,
     run_scripted_pipeline,
 )
+
+pytestmark = pytest.mark.usefixtures("offline_judge_probes")
 
 PROFILE = AuthoringProfileSettings(
     id="test-profile",
@@ -211,11 +222,14 @@ async def test_all_authoring_endpoints_require_sign_in(
 
 
 @pytest.mark.asyncio
-async def test_capabilities_are_safe_and_server_configured(checked_env: AuthoringHarness) -> None:
+async def test_capabilities_are_safe_and_server_configured(
+    checked_env: AuthoringHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("EDCRAFT_JUDGE_MODEL", raising=False)
     response = await checked_env.client.get("/ai-authoring/capabilities")
     assert response.status_code == 200
     body = response.json()
-    assert set(body["enabled_domains"]) == {"code", "math", "biology", "chemistry", "physics"}
+    assert set(body["enabled_domains"]) == {"code", "math", "chemistry", "physics"}
     for subject, required in {"math": "H2 Mathematics.", "code": "H2 Computing."}.items():
         prompts = body["syllabus_prompts"][subject].values()
         assert any(prompt.startswith(required) for prompt in prompts)
@@ -232,10 +246,44 @@ async def test_capabilities_are_safe_and_server_configured(checked_env: Authorin
     assert body["min_distractors"] == 1
     assert body["max_distractors"] == 10
     assert body["default_distractors"] == 3
-    assert body["judge"]["provider"]
-    assert body["judge"]["model"]
+    assert body["judge"] is None
     assert "api_key" not in response.text
     assert "http" not in response.text
+
+
+async def test_biology_is_excluded_from_authoring_capabilities_even_if_configured(
+    checked_env: AuthoringHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ENABLED_DOMAINS_ENV, "code,math,biology,chemistry,physics")
+    response = await checked_env.client.get("/ai-authoring/capabilities")
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body["enabled_domains"]) == {"code", "math", "chemistry", "physics"}
+    assert "biology" not in body["syllabus_prompts"]
+
+
+@pytest.mark.parametrize(
+    "materials",
+    [None, {"lecture": [{"document": "Lecture.pdf", "pages": [1], "text": "Mitosis"}]}],
+    ids=["description", "uploaded-materials"],
+)
+async def test_biology_jobs_are_rejected_even_if_configured(
+    checked_env: AuthoringHarness, monkeypatch: pytest.MonkeyPatch, materials: Any
+) -> None:
+    monkeypatch.setenv(ENABLED_DOMAINS_ENV, "code,math,biology,chemistry,physics")
+    response = await checked_env.client.post(
+        "/ai-authoring/jobs",
+        json=payload(
+            domain="biology", prompt="Write a question about mitosis", materials=materials
+        ),
+    )
+    assert response.status_code == 422, response.text
+    assert any(
+        error["loc"] == ["body", "domain"] and "Unsupported domain 'biology'" in error["msg"]
+        for error in response.json()["detail"]
+    )
+    history = await checked_env.client.get("/ai-authoring/jobs")
+    assert history.json() == []
 
 
 @pytest.mark.asyncio
@@ -439,7 +487,7 @@ async def test_real_scripted_math_pipeline_round_trips_through_api(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("domain", "prompt", "item", "case_id", "expected_answers"),
+    ("domain", "prompt", "item", "question_template", "case_id", "expected_answers"),
     [
         (
             "chemistry",
@@ -452,6 +500,8 @@ async def test_real_scripted_math_pipeline_round_trips_through_api(
                 "proposed_atoms_per_molecule": 2,
                 "distractor_atoms_per_molecule": [0, 1, 3, 4, 5, 6],
             },
+            "A sample of {formula} contains this many formula units: {molecule_count}. "
+            "How many atoms of {element} are in the sample?",
             "atom_count",
             {"2", "4"},
         ),
@@ -476,6 +526,8 @@ async def test_real_scripted_math_pipeline_round_trips_through_api(
                     {"const": "0"},
                 ],
             },
+            "A cart of mass {m} moves along a track. A constant resultant force of {F} "
+            "acts along the positive direction. Find the signed acceleration.",
             "newton_acceleration",
             {"2 m/s²", "3 m/s²"},
         ),
@@ -487,11 +539,17 @@ async def test_fresh_science_task_round_trips_through_the_registered_domain(
     domain: str,
     prompt: str,
     item: dict[str, Any],
+    question_template: str,
     case_id: str,
     expected_answers: set[str],
 ) -> None:
     monkeypatch.setenv(ENABLED_DOMAINS_ENV, domain)
     checker = f"{domain}_verify_authored_task"
+    task_model = AtomCountTask if domain == "chemistry" else QuantitativeTask
+    # The locked wheel predates wording. The sibling source enables the new protocol.
+    requires_wording = "question_template" in task_model.model_fields
+    if requires_wording:
+        item = {**item, "question_template": question_template}
 
     class ScriptedTaskAuthor:
         provider = "stub"
@@ -527,8 +585,25 @@ async def test_fresh_science_task_round_trips_through_the_registered_domain(
         [review_case] = envelope["template"]["case_previews"]
         assert review_case["case_id"] == case_id
         assert review_case["seed"] == 0
+        assert envelope["requires_wording_review"] is requires_wording
         digest = envelope["artifact_sha256"]
-        assert (await approve(env, job_id, digest)).status_code == 200
+        preview = await env.client.post(f"/ai-authoring/jobs/{job_id}/preview", json={"seed": 0})
+        assert preview.status_code == 200, preview.text
+        question_preview = preview.json()["question"]
+        if requires_wording:
+            receipt = question_preview.pop("calculation_review")
+            assert receipt == review_case["calculation_review"]
+            assert receipt["answer"] == review_case["answer"]
+            assert review_case["question"].startswith(question_template.split("{", 1)[0])
+            assert (await approve(env, job_id, digest)).status_code == 422
+            decision = await env.client.post(
+                f"/ai-authoring/jobs/{job_id}/approval",
+                json={"artifact_sha256": digest, "decision": "approved", "wording_reviewed": True},
+            )
+        else:
+            decision = await approve(env, job_id, digest)
+        assert decision.status_code == 200, decision.text
+        assert decision.json()["wording_reviewed"] is requires_wording
         url = f"/ai-authoring/jobs/{job_id}/generate"
         args = {"artifact_sha256": digest, "seed": 0, "quantity": 8}
         response = await env.client.post(url, json=args)
@@ -539,10 +614,14 @@ async def test_fresh_science_task_round_trips_through_the_registered_domain(
         assert all(
             len(set(question["choices"])) == 4
             and question["choices"][question["correct_index"]] == question["answer"]
+            and "calculation_review" not in question
             for question in batch
         )
-        assert batch[0]["question"] == review_case["question"]
-        assert batch[0]["choices"] == review_case["choices"]
+        assert batch[0] == question_preview
+        assert (batch[0]["question"], batch[0]["choices"]) == (
+            review_case["question"],
+            review_case["choices"],
+        )
         replay = await env.client.post(url, json=args)
         assert replay.status_code == 200, replay.text
         assert replay.json()["questions"] == batch
@@ -563,10 +642,16 @@ async def test_stub_domain_round_trips_through_the_real_service(
         assert envelope["template"]["candidate"]["instructions"] == "Choose the greeting."
         assert envelope["validation_limits"] is None
         assert envelope["candidate"]["choices"] == ["Hello", "Hi", "Hey"]
+        assert envelope["requires_wording_review"] is False
         digest = envelope["artifact_sha256"]
 
         assert (await approve(env, job_id, "0" * 64)).status_code == 409
-        assert (await approve(env, job_id, digest)).status_code == 200
+        decision = await env.client.post(
+            f"/ai-authoring/jobs/{job_id}/approval",
+            json={"artifact_sha256": digest, "decision": "approved", "wording_reviewed": True},
+        )
+        assert decision.status_code == 200, decision.text
+        assert decision.json()["wording_reviewed"] is False
 
         preview = await env.client.post(f"/ai-authoring/jobs/{job_id}/preview", json={"seed": 7})
         assert preview.status_code == 200, preview.text
@@ -923,6 +1008,258 @@ async def test_damaged_review_report_fails_closed_everywhere(
     stored = (await env.client.get(f"/ai-authoring/jobs/{job_id}")).json()
     assert stored["last_generation"] is None
     assert stored["approval"]["decision"] == "approved"
+
+
+@pytest.mark.asyncio
+async def test_teacher_preview_requires_wording_confirmation_without_exporting_the_receipt(
+    tmp_path: Path, stub_domain: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class TeacherPreview(StubQuestion):
+        calculation_review: str
+
+    def preview_question(
+        domain: StubDomain, artifact: StubValidatedTemplate, *, seed: int
+    ) -> StubQuestion:
+        question = domain.generate_question(artifact, seed=seed)
+        if seed == 0:
+            return question
+        return TeacherPreview(
+            **question.model_dump(), calculation_review=f"Checked calculation for seed {seed}"
+        )
+
+    monkeypatch.setattr(StubDomain, "preview_question", preview_question, raising=False)
+    monkeypatch.setattr(StubDomain, "preview_question_model", TeacherPreview, raising=False)
+    monkeypatch.setattr(StubValidatedTemplate, "requires_wording_review", True, raising=False)
+
+    async with env_for(tmp_path, StaticExecutor(make_stub_checked_report)) as env:
+        job_id = await complete_job(env, domain=stub_domain)
+        url = f"/ai-authoring/jobs/{job_id}"
+        envelope = await review(env, job_id)
+        assert envelope["requires_wording_review"] is True
+        digest = envelope["artifact_sha256"]
+        generation = {"artifact_sha256": digest, "seed": 7, "quantity": 1}
+
+        invalid_preview = await env.client.post(f"{url}/preview", json={"seed": 0})
+        assert invalid_preview.status_code == 409, invalid_preview.text
+
+        # A persisted decision from an earlier backend omits wording_reviewed.
+        env.store.save_approval(
+            job_id,
+            ApprovalRecord(
+                decision="approved",
+                artifact_sha256=digest,
+                reviewer_id=env.user.id,
+                reviewer=str(env.user.id),
+                decided_at=datetime.now(UTC),
+            ),
+        )
+        assert (await review(env, job_id))["approval"]["wording_reviewed"] is False
+        blocked = await env.client.post(f"{url}/generate", json=generation)
+        assert blocked.status_code == 409, blocked.text
+
+        rejected = await env.client.post(
+            f"{url}/approval",
+            json={"artifact_sha256": digest, "decision": "rejected", "wording_reviewed": True},
+        )
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["wording_reviewed"] is False
+
+        preview = await env.client.post(f"{url}/preview", json={"seed": 7})
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["artifact_sha256"] == digest
+        question = preview.json()["question"]
+        assert question.pop("calculation_review") == "Checked calculation for seed 7"
+
+        unchecked = await approve(env, job_id, digest)
+        assert unchecked.status_code == 422, unchecked.text
+        assert "Review the question wording" in unchecked.json()["detail"]
+
+        confirmed = await env.client.post(
+            f"{url}/approval",
+            json={"artifact_sha256": digest, "decision": "approved", "wording_reviewed": True},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["artifact_sha256"] == digest
+        assert confirmed.json()["wording_reviewed"] is True
+        assert (await review(env, job_id))["approval"]["wording_reviewed"] is True
+
+        batch = await env.client.post(f"{url}/generate", json=generation)
+        assert batch.status_code == 200, batch.text
+        assert batch.json()["questions"] == [question]
+
+
+@pytest.mark.asyncio
+async def test_preview_and_batch_handle_rejected_seeds_off_the_request_loop(
+    checked_env: AuthoringHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = checked_env
+    job_id = await complete_job(env)
+    digest = (await review(env, job_id))["artifact_sha256"]
+    assert (await approve(env, job_id, digest)).status_code == 200
+
+    request_thread = threading.get_ident()
+    generate = AiAuthoringService._generate_raw
+
+    def generate_with_one_rejection(artifact: Any, domain: Any, seed: int) -> dict[str, Any]:
+        assert threading.get_ident() != request_thread
+        if seed == 7:
+            raise ValueError("Private worker failure details")
+        return generate(artifact, domain, seed)
+
+    monkeypatch.setattr(
+        AiAuthoringService, "_generate_raw", staticmethod(generate_with_one_rejection)
+    )
+
+    preview = await env.client.post(f"/ai-authoring/jobs/{job_id}/preview", json={"seed": 7})
+    assert preview.status_code == 409, preview.text
+    assert preview.json() == {
+        "detail": "The artifact could not produce a question for this seed.",
+        "error_type": "AuthoringConflict",
+    }
+
+    batch = await env.client.post(
+        f"/ai-authoring/jobs/{job_id}/generate",
+        json={"artifact_sha256": digest, "seed": 7, "quantity": 2},
+    )
+    assert batch.status_code == 200, batch.text
+    assert [question["seed"] for question in batch.json()["questions"]] == [8]
+    assert batch.json()["warnings"] == [
+        "Seed 7 did not produce a usable question from the finite template domain."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_worker_failure_stops_generation_and_is_reported_as_unavailable(
+    checked_env: AuthoringHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = checked_env
+    job_id = await complete_job(env)
+    digest = (await review(env, job_id))["artifact_sha256"]
+    assert (await approve(env, job_id, digest)).status_code == 200
+
+    generate = TemplateApplication.generate_question
+    attempted_seeds: list[int] = []
+
+    def failing_worker(self: TemplateApplication, *args: Any, **kwargs: Any) -> Any:
+        seed = kwargs["seed"]
+        attempted_seeds.append(seed)
+        if seed == 8:
+            raise GenerationWorkerUnavailable("Private worker failure details")
+        return generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(TemplateApplication, "generate_question", failing_worker)
+    preview = await env.client.post(f"/ai-authoring/jobs/{job_id}/preview", json={"seed": 8})
+    assert preview.status_code == 503, preview.text
+    assert preview.json()["detail"] == "The question checker is unavailable. Try again shortly."
+
+    attempted_seeds.clear()
+    batch = await env.client.post(
+        f"/ai-authoring/jobs/{job_id}/generate",
+        json={"artifact_sha256": digest, "seed": 7, "quantity": 3},
+    )
+    assert batch.status_code == 503, batch.text
+    assert batch.json() == preview.json()
+    assert attempted_seeds == [7, 8]
+    stored = await env.client.get(f"/ai-authoring/jobs/{job_id}")
+    assert stored.json()["last_generation"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_seed_usable", [True, False])
+async def test_batch_time_limit_keeps_only_completed_questions(
+    checked_env: AuthoringHarness, monkeypatch: pytest.MonkeyPatch, first_seed_usable: bool
+) -> None:
+    env = checked_env
+    job_id = await complete_job(env)
+    digest = (await review(env, job_id))["artifact_sha256"]
+    assert (await approve(env, job_id, digest)).status_code == 200
+
+    preview = await env.client.post(f"/ai-authoring/jobs/{job_id}/preview", json={"seed": 7})
+    assert preview.status_code == 200, preview.text
+    checked_question = preview.json()["question"]
+    assert isinstance(checked_question, dict)
+
+    release = threading.Event()
+    finished = threading.Event()
+    attempted_seeds: list[int] = []
+
+    def slow_worker(artifact: Any, domain: Any, seed: int) -> dict[str, Any]:
+        attempted_seeds.append(seed)
+        if seed == 7 and not first_seed_usable:
+            raise ValueError("Invalid concrete question")
+        if seed == 8:
+            try:
+                assert release.wait(5)
+            finally:
+                finished.set()
+        return checked_question
+
+    monkeypatch.setattr(ai_authoring_service, "_EXPANSION_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(AiAuthoringService, "_generate_raw", staticmethod(slow_worker))
+    try:
+        async with asyncio.timeout(2):
+            batch = await env.client.post(
+                f"/ai-authoring/jobs/{job_id}/generate",
+                json={"artifact_sha256": digest, "seed": 7, "quantity": 3},
+            )
+        assert attempted_seeds == [7, 8]
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 2)
+
+    stored = (await env.client.get(f"/ai-authoring/jobs/{job_id}")).json()["last_generation"]
+    if first_seed_usable:
+        assert batch.status_code == 200, batch.text
+        assert [question["seed"] for question in batch.json()["questions"]] == [7]
+        assert batch.json()["warnings"] == [
+            "The batch reached the server time limit after 1 of 3 seeds. "
+            "Try a smaller batch for the remaining seeds."
+        ]
+        assert stored["actual_quantity"] == 1
+        assert stored["requested_quantity"] == 3
+    else:
+        assert batch.status_code == 503, batch.text
+        assert batch.json()["detail"] == (
+            "Question generation exceeded the server time limit. Try a smaller batch."
+        )
+        assert stored is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["preview", "generate"])
+async def test_expansion_times_out_while_waiting_for_a_worker_slot(
+    checked_env: AuthoringHarness, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    env = checked_env
+    job_id = await complete_job(env)
+    digest = (await review(env, job_id))["artifact_sha256"]
+    assert (await approve(env, job_id, digest)).status_code == 200
+
+    request: dict[str, Any] = {"seed": 7}
+    if route == "generate":
+        request.update(artifact_sha256=digest, quantity=3)
+
+    release = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as occupied_executor:
+        occupied_executor.submit(release.wait)
+        monkeypatch.setattr(ai_authoring_service, "_EXPANSION_EXECUTOR", occupied_executor)
+        monkeypatch.setattr(ai_authoring_service, "_EXPANSION_TIMEOUT_SECONDS", 0.05)
+        try:
+            async with asyncio.timeout(2):
+                response = await env.client.post(
+                    f"/ai-authoring/jobs/{job_id}/{route}", json=request
+                )
+            assert response.status_code == 503, response.text
+            assert response.json()["detail"] == (
+                "The question checker did not respond in time. Try again shortly."
+                if route == "preview"
+                else "Question generation exceeded the server time limit. Try a smaller batch."
+            )
+        finally:
+            release.set()
+
+    stored = await env.client.get(f"/ai-authoring/jobs/{job_id}")
+    assert stored.json()["last_generation"] is None
 
 
 @pytest.mark.asyncio

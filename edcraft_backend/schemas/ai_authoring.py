@@ -109,15 +109,33 @@ class AuthoringJudgeSelections(BaseModel):
     relevance: AuthoringModelSelection | None = None
 
 
-class SubmitAuthoringJobRequest(AuthoringModelSelection):
+class JudgeCompatibilityRequest(AuthoringModelSelection):
+    """Question writer and optional advisory overrides, without question data."""
+
+    judges: AuthoringJudgeSelections | None = None
+
+
+class JudgeCompatibilityResult(BaseModel):
+    """Decision capability and the selected or effective model."""
+
+    status: Literal["compatible", "fallback", "unknown", "unavailable"]
+    provider: str
+    model: str
+
+
+class JudgeCompatibilityResponse(BaseModel):
+    difficulty: JudgeCompatibilityResult
+    relevance: JudgeCompatibilityResult
+
+
+class SubmitAuthoringJobRequest(JudgeCompatibilityRequest):
     """One request to author a reusable question template."""
 
-    domain: str = "code"
+    domain: str = Field(default="code", validate_default=True)
     prompt: str = Field(min_length=1, max_length=4000)
     difficulty: Difficulty
     materials: AuthoringMaterials | None = None
     num_distractors: DistractorCount = DEFAULT_DISTRACTORS
-    judges: AuthoringJudgeSelections | None = None
 
     @field_validator("prompt")
     @classmethod
@@ -128,10 +146,16 @@ class SubmitAuthoringJobRequest(AuthoringModelSelection):
 
     @field_validator("domain")
     @classmethod
-    def require_registered_domain(cls, value: str) -> str:
-        if value not in enabled_domains():
-            supported = ", ".join(enabled_domains())
-            raise ValueError(f"Unsupported domain {value!r}; choose one of: {supported}")
+    def require_enabled_domain(cls, value: str) -> str:
+        domains = enabled_domains()
+        if value not in domains:
+            if not domains:
+                raise ValueError(
+                    f"Unsupported domain {value!r}. No authoring subjects are enabled."
+                )
+            raise ValueError(
+                f"Unsupported domain {value!r}. Enabled subjects are {', '.join(domains)}."
+            )
         return value
 
 
@@ -152,6 +176,7 @@ class StoredReviewerApproval(BaseModel):
     reviewer: str
     note: str | None = None
     decided_at: datetime
+    wording_reviewed: bool = False
 
 
 class GenerationMetadata(BaseModel):
@@ -174,6 +199,7 @@ class AuthoringJobStatusResponse(BaseModel):
 
     job_id: UUID
     state: Literal["queued", "running", "completed", "failed"]
+    read_only: bool = False
     progress: AuthoringProgress | None = None
     result: AuthoringSummary | None = None
     error: PublicAuthoringError | None = None
@@ -189,6 +215,7 @@ class AuthoringJobSummary(BaseModel):
     job_id: UUID
     domain: str
     state: Literal["queued", "running", "completed", "failed"]
+    read_only: bool = False
     result_status: Literal["checked", "needs_review", "error"] | None = None
     created_at: datetime
     started_at: datetime | None = None
@@ -285,10 +312,12 @@ class AuthoringReviewResponse(BaseModel):
     job_id: UUID
     state: Literal["queued", "running", "completed", "failed"]
     domain: str
+    read_only: bool = False
     artifact_id: str | None = None
     artifact_sha256: Sha256 | None = None
     library_revision: str
     request: AuthoringRequestView
+    requires_wording_review: bool = False
     template: ReviewTemplate | None = None
     checks: list[ReviewCheck] = Field(default_factory=list)
     attempts: list[ReviewAttempt] = Field(default_factory=list)
@@ -330,6 +359,7 @@ class ApprovalRequest(BaseModel):
     artifact_sha256: Sha256
     decision: Literal["approved", "rejected"]
     note: str | None = Field(default=None, max_length=2000)
+    wording_reviewed: bool = False
 
     @field_validator("note")
     @classmethod
@@ -396,6 +426,9 @@ __all__ = [
     "GenerateRequest",
     "GeneratedQuestionsBatch",
     "GenerationMetadata",
+    "JudgeCompatibilityRequest",
+    "JudgeCompatibilityResponse",
+    "JudgeCompatibilityResult",
     "JudgeDisplay",
     "PreviewRequest",
     "PreviewResponse",

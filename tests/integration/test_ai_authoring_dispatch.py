@@ -39,11 +39,11 @@ from edcraft_backend.services.ai_authoring_dispatch_store import DurableAuthorin
 from edcraft_backend.services.ai_authoring_lifecycle import AuthoringAdmissionFull
 from edcraft_backend.services.ai_authoring_runtime import JobExecutor
 from edcraft_backend.services.ai_authoring_service import AiAuthoringService
-from edcraft_backend.services.ai_authoring_store import StoredJob
+from edcraft_backend.services.ai_authoring_store import AuthoringConflict, StoredJob
 from edcraft_backend.services.ai_domains import LIBRARY_REVISION
 from tests.ai_authoring_helpers import StaticExecutor, make_checked_report
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("offline_judge_probes")]
 
 _SUBMISSION = SubmitAuthoringJobRequest(
     prompt="Create a deterministic tracing question",
@@ -154,6 +154,65 @@ def replica(
             transport=httpx.MockTransport(simulation),
         ),
     )
+
+
+async def save_retired_subject(
+    sessions: async_sessionmaker[AsyncSession], job_id: UUID
+) -> None:
+    """Simulate the stored subject of a job admitted before retirement."""
+    async with sessions.begin() as db:
+        data = await db.get(AuthoringJobData, job_id)
+        assert data is not None
+        data.record = {**data.record, "request": {**data.record["request"], "domain": "biology"}}
+
+
+@pytest.mark.parametrize("mode", ["inline", "nomad"])
+async def test_dispatch_fails_a_queued_retired_subject_without_running_it(
+    dispatch_db: tuple[async_sessionmaker[AsyncSession], tuple[UUID, ...]],
+    simulation: NomadSimulation,
+    mode: Literal["inline", "nomad"],
+) -> None:
+    sessions, (owner, *_) = dispatch_db
+    executor = StaticExecutor(make_checked_report)
+    service = replica(sessions, simulation, mode, executor)
+    job = await service.submit(owner, _SUBMISSION)
+    await save_retired_subject(sessions, job.job_id)
+
+    try:
+        await service.worker_lifecycle().dispatch_once()
+        if mode == "inline":
+            await asyncio.wait_for(service.wait_for_idle(), timeout=5)
+    finally:
+        await service.shutdown()
+
+    saved = await service.get_job(owner, job.job_id)
+    assert saved.state == "failed"
+    assert saved.error is not None and saved.error.code == "DOMAIN_RETIRED"
+    assert executor.calls == 0
+    assert not simulation.registration_requests
+
+
+async def test_running_nomad_job_cannot_fetch_context_for_a_retired_subject(
+    dispatch_db: tuple[async_sessionmaker[AsyncSession], tuple[UUID, ...]],
+    simulation: NomadSimulation,
+) -> None:
+    sessions, (owner, *_) = dispatch_db
+    service = replica(sessions, simulation)
+    job = await service.submit(owner, _SUBMISSION)
+    lifecycle = service.worker_lifecycle()
+    await lifecycle.dispatch_once()
+    [(job_id, attempt_id)] = await DurableAuthoringStore(sessions).active_attempts("nomad")
+    assert job_id == job.job_id
+    name = nomad_authoring_job_id(job_id, attempt_id)
+    await save_retired_subject(sessions, job_id)
+
+    token = simulation.env(name)["EDCRAFT_WORKER_TOKEN"]
+    with pytest.raises(AuthoringConflict, match="read-only"):
+        await lifecycle.worker_context(job_id, attempt_id, token, "allocation")
+
+    await lifecycle.dispatch_once()
+    assert simulation.stop_requests == {name}
+    assert (await service.get_job(owner, job_id)).state == "failed"
 
 
 async def test_concurrent_admission_and_claim_enforce_both_limits(
@@ -397,6 +456,7 @@ async def test_worker_context_preserves_an_unconfigured_advisory_role(
 ) -> None:
     sessions, (owner, *_rest) = dispatch_db
     monkeypatch.setenv("EDCRAFT_JUDGE_PROVIDER", "soclaas")
+    monkeypatch.setenv("EDCRAFT_JUDGE_MODEL", "x-test-3")
     monkeypatch.delenv("SOCLAAS_API_KEY", raising=False)
     service = replica(sessions, simulation)
     job = await service.submit(owner, _SUBMISSION.model_copy(update={"judges": None}))

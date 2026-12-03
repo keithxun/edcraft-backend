@@ -43,7 +43,11 @@ from edcraft_backend.services.ai_authoring_store import (
     AuthoringStoreError,
     StoredJob,
 )
-from edcraft_backend.services.ai_domains import LIBRARY_REVISION
+from edcraft_backend.services.ai_domains import (
+    LIBRARY_REVISION,
+    READ_ONLY_DOMAIN_DETAIL,
+    supports_domain,
+)
 from edcraft_backend.services.provider_host_guard import allow_private_provider_hosts
 from edcraft_backend.services.provider_secrets import ProviderSecretError
 
@@ -60,6 +64,7 @@ _JOB_TIMED_OUT = PublicAuthoringError(
     code="AUTHORING_TIMEOUT",
     message="Authoring timed out before the job produced a result.",
 )
+_DOMAIN_RETIRED = PublicAuthoringError(code="DOMAIN_RETIRED", message=READ_ONLY_DOMAIN_DETAIL)
 
 
 class AuthoringWorkerUnauthorized(EdCraftBaseException):
@@ -179,8 +184,13 @@ class DurableAuthoringLifecycle:
             job_name = row.nomad_job_id
             if data.attempt_ended_at is not None or deadline is None or job_name is None:
                 return
-            stop = _now() >= deadline or row.user_id is None
-            if stop:
+            retired = row.user_id is not None and not supports_domain(
+                self._store._snapshot(row, data).request.domain
+            )
+            stop = retired or _now() >= deadline or row.user_id is None
+            if retired:
+                self._store.fail_attempt(row, data, _DOMAIN_RETIRED)
+            elif stop:
                 error = _JOB_TIMED_OUT if row.user_id is not None else _WORKER_FAILED
                 self._store.fail_attempt(row, data, error)
             known_registration = data.nomad_registered_at
@@ -257,15 +267,16 @@ class DurableAuthoringLifecycle:
                 return
             row, data = attempt
             deadline = data.attempt_deadline_at
+            job = self._store._snapshot(row, data)
+            if not supports_domain(job.request.domain):
+                self._store.release_attempt(row, data, _DOMAIN_RETIRED)
+                return
             try:
                 payload = self._secrets.decrypt(data.execution_payload)
             except ProviderSecretError:
                 self._store.release_attempt(row, data, _WORKER_FAILED)
                 return
-            if (
-                deadline is None
-                or self._store._snapshot(row, data).library_revision != LIBRARY_REVISION
-            ):
+            if deadline is None or job.library_revision != LIBRARY_REVISION:
                 self._store.release_attempt(row, data, _WORKER_FAILED)
                 return
         runtime = payload.runtime(self._executor)
@@ -362,6 +373,8 @@ class DurableAuthoringLifecycle:
                 or (data.worker_claim_id != allocation_id and not first_context)
             ):
                 raise AuthoringWorkerUnauthorized()
+            if not supports_domain(self._store._snapshot(row, data).request.domain):
+                raise AuthoringConflict(READ_ONLY_DOMAIN_DETAIL)
             yield row, data, deadline
 
     async def worker_context(

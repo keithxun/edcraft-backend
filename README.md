@@ -86,7 +86,7 @@ make dev
 ```
 
 
-### Local five-subject demo
+### Local four-subject demo
 
 Place the frontend checkout beside this backend, named `edcraft-frontend`. For Compose, configure `DATABASE_URL` in `.env.development` to use the `postgres` service hostname and the same credentials as `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`. For a local password-login demo, set `EMAIL_ENABLED=false` in that file so you can create an active demo account without SMTP. For host-based development the database hostname is normally `localhost`. The backend includes a checksum-locked validator wheel built from the Git revision recorded under `vendor/`. The source is maintained in the validator repository on `codex/domain-seam`.
 
@@ -96,6 +96,14 @@ docker compose --profile demo exec backend python -m edcraft_backend.services.ma
 ```
 
 Open http://localhost:3000, create a local account, sign in and select **AI Authoring → From module materials**. The second command enables local semantic retrieval. Page selection and keyword retrieval work independently.
+
+For development against edits in a sibling `ai` checkout, start the backend from
+this directory with the local database configured and migrated. This runs the
+validator and worker in the same process and reloads either source tree on edits.
+
+```sh
+PYTHONPATH="../ai/src" AUTHORING_EXECUTOR=inline .venv/bin/python -m uvicorn edcraft_backend.main:app --reload --reload-dir edcraft_backend --reload-dir ../ai/src
+```
 
 ### 4. Access API
 
@@ -217,6 +225,22 @@ The shared `jobs` table tracks execution. The linked `authoring_job_data` row
 preserves the reviewed request, exact artifact and report bytes, their hashes,
 the teacher's decision, and seeded generation metadata. Apply Alembic migrations
 before starting the API.
+
+Difficulty and relevance inherit the selected question model and its connection.
+Teachers can choose a different model for either check in Advanced settings.
+Setting `EDCRAFT_JUDGE_MODEL` explicitly supplies a deployment default for
+relevance alone. The teacher's selection takes precedence. The SoCLaaS
+`x-test-2` difficulty check uses low reasoning effort when its first
+classification needs a follow-up assessment.
+
+Before submission, the form checks whether each judge returns token probabilities
+for its answer. The probes use short synthetic prompts and reuse recent results.
+If a judge is incompatible, the form names the fallback for the affected check.
+The question-writing model stays selected. Set `AUTHORING_DECISION_FALLBACK_PROVIDER`
+and `AUTHORING_DECISION_FALLBACK_MODEL` to change the server fallback from
+`soclaas` / `x-test-2`. Configure the corresponding server credential. A temporary
+provider failure is shown as unverified. An unusable decision during a job can
+try the fallback once. The report records the model that judged the question.
 
 The default `AUTHORING_EXECUTOR=inline` runs the validator locally. Set
 `AUTHORING_EXECUTOR=nomad` to schedule one pinned authoring worker per attempt.

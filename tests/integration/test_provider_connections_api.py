@@ -42,6 +42,8 @@ from tests.ai_authoring_helpers import StaticExecutor, make_checked_report
 from tests.conftest import _create_test_client
 from tests.factories import create_and_login_user
 
+pytestmark = pytest.mark.usefixtures("offline_judge_probes")
+
 BASE_URL = "https://api.example.com/v1"
 API_KEY = "sk-test-secret-1234"
 PROFILE = AuthoringProfileSettings(
@@ -498,6 +500,32 @@ async def test_capabilities_only_offer_enabled_connections(
         assert response.json()["connections"] == []
 
 
+async def test_judge_preflight_uses_only_the_callers_connections(
+    test_client: AsyncClient, user: User, db_session: AsyncSession, tmp_path: Path
+) -> None:
+    created = await create_connection(test_client)
+    options = {
+        "connection_id": created["id"],
+        "model": "gpt-test",
+        "judges": {"relevance": {"connection_id": created["id"], "model": "gpt-other"}},
+    }
+    executor = StaticExecutor(make_checked_report)
+    async with authoring_env(tmp_path, executor):
+        checked = await test_client.post("/ai-authoring/judge-compatibility", json=options)
+        assert checked.status_code == 200, checked.text
+        assert checked.json() == {
+            "difficulty": {"status": "compatible", "provider": "openai", "model": "gpt-test"},
+            "relevance": {"status": "compatible", "provider": "openai", "model": "gpt-other"},
+        }
+        assert API_KEY not in checked.text
+        assert BASE_URL not in checked.text
+
+        other = await create_and_login_user(test_client, db_session)
+        assert other.id != user.id
+        inaccessible = await test_client.post("/ai-authoring/judge-compatibility", json=options)
+        assert inaccessible.status_code == 404
+
+
 async def test_submit_uses_connection_credentials(
     test_client: AsyncClient,
     tmp_path: Path,
@@ -561,11 +589,13 @@ async def test_submit_keeps_legacy_profile_path_working(
         assert command.author.model == "stub-model"
 
 
-async def test_judges_use_the_role_defaults_when_not_selected(
+async def test_both_judges_inherit_the_author_when_not_selected(
     test_client: AsyncClient,
     user: User,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("EDCRAFT_JUDGE_MODEL", raising=False)
     executor = StaticExecutor(lambda command: make_checked_report(command))
 
     async with authoring_env(tmp_path, executor) as service:
@@ -583,9 +613,7 @@ async def test_judges_use_the_role_defaults_when_not_selected(
 
         runtime = executor.runtimes[0]
         assert runtime.difficulty == runtime.author
-        assert runtime.relevance == ResolvedConnection.for_judge(
-            provider="soclaas", model="x-test-3"
-        )
+        assert runtime.relevance == runtime.author
         stored = await service.get_job(user.id, job_id)
         assert stored.request.judges is None
 
@@ -658,7 +686,9 @@ async def test_judge_can_use_a_server_profile_while_author_uses_a_connection(
     test_client: AsyncClient,
     user: User,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("EDCRAFT_JUDGE_MODEL", raising=False)
     created = await create_connection(test_client)
     executor = StaticExecutor(lambda command: make_checked_report(command))
 
@@ -682,9 +712,7 @@ async def test_judge_can_use_a_server_profile_while_author_uses_a_connection(
         assert runtime.difficulty.selection.provider == "stub"
         assert runtime.difficulty.selection.model == "stub-model"
         assert runtime.difficulty.is_byok is False
-        assert runtime.relevance == ResolvedConnection.for_judge(
-            provider="soclaas", model="x-test-3"
-        )
+        assert runtime.relevance == runtime.author
 
 
 async def test_submit_rejects_unknown_disabled_or_mixed_judge_selections(

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime
 from inspect import iscoroutinefunction
 from typing import Any, cast
@@ -24,18 +27,20 @@ from edcraft_validator.domain_types import (
     MIN_DISTRACTORS,
 )
 from edcraft_validator.domains.domain_contract import DomainModule
-from edcraft_validator.domains.domain_modes import for_artifact, load_artifact
+from edcraft_validator.domains.domain_modes import for_artifact
 from edcraft_validator.domains.domain_registry import create_domain
 from edcraft_validator.llm.judge_configuration import (
     JudgeSettings,
     load_judge_settings,
 )
-from pydantic import ValidationError
+from edcraft_validator.validation.validation_contracts import GenerationWorkerUnavailable
+from pydantic import BaseModel, ValidationError
 
 from edcraft_backend.config.settings import (
     AuthoringProfileSettings,
     AuthoringSettings,
 )
+from edcraft_backend.exceptions import EdCraftBaseException
 from edcraft_backend.executors.nomad_authoring import NomadAuthoringExecutor
 from edcraft_backend.schemas.ai_authoring import (
     ApprovalRequest,
@@ -49,6 +54,8 @@ from edcraft_backend.schemas.ai_authoring import (
     GeneratedQuestionsBatch,
     GenerateRequest,
     GenerationMetadata,
+    JudgeCompatibilityRequest,
+    JudgeCompatibilityResponse,
     JudgeDisplay,
     PreviewResponse,
     ReviewAttempt,
@@ -60,6 +67,7 @@ from edcraft_backend.schemas.ai_authoring import (
     ValidationLimits,
 )
 from edcraft_backend.schemas.provider_connection import ProviderConnectionResponse
+from edcraft_backend.services.ai_authoring_compatibility import JudgeCompatibilityProbe
 from edcraft_backend.services.ai_authoring_dispatch import (
     AuthoringWorkerUnauthorized,
     DurableAuthoringLifecycle,
@@ -81,8 +89,9 @@ from edcraft_backend.services.ai_authoring_store import (
     AuthoringStore,
     EvidenceRequirement,
     StoredJob,
+    requires_wording_review,
 )
-from edcraft_backend.services.ai_domains import LIBRARY_REVISION, enabled_domains
+from edcraft_backend.services.ai_domains import LIBRARY_REVISION, enabled_domains, supports_domain
 from edcraft_backend.services.provider_endpoint import ResolvedConnection
 
 ApprovalView = StoredReviewerApproval
@@ -90,6 +99,21 @@ ApprovalView = StoredReviewerApproval
 logger = logging.getLogger(__name__)
 
 MAX_FINDING_TEXT = 2_000
+
+# Cancelled requests can leave a subprocess running until its deadline. Limit
+# running expansion work here so cancellation cannot free a slot prematurely.
+_EXPANSION_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="authoring-expansion")
+
+# Allow the API to reply before the client's 30-second timeout.
+_EXPANSION_TIMEOUT_SECONDS = 28.0
+_BATCH_TIMEOUT_DETAIL = "Question generation exceeded the server time limit. Try a smaller batch."
+
+
+class AuthoringGenerationUnavailable(EdCraftBaseException):
+    """The server could not complete question generation."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, 503)
 
 
 class AiAuthoringService:
@@ -106,6 +130,7 @@ class AiAuthoringService:
         self.settings = settings
         self.store = store if store is not None else DurableAuthoringStore()
         self._executor: JobExecutor = executor or run_library_authoring_job
+        self._judge_probe = JudgeCompatibilityProbe()
         self.lifecycle: AuthoringLifecycle | DurableAuthoringLifecycle = (
             DurableAuthoringLifecycle(self.store, settings, self._executor, nomad=nomad)
             if isinstance(self.store, DurableAuthoringStore)
@@ -128,7 +153,9 @@ class AiAuthoringService:
         )
 
     def _configured_judge(self) -> JudgeSettings | None:
-        """Load the server-configured advisory judge, or None when invalid."""
+        """Use a deployment relevance override only when it names a model."""
+        if not os.environ.get("EDCRAFT_JUDGE_MODEL", "").strip():
+            return None
         try:
             return load_judge_settings()
         except (ValueError, ValidationError):
@@ -178,6 +205,64 @@ class AiAuthoringService:
             default_distractors=DEFAULT_DISTRACTORS,
         )
 
+    def _prepare_runtime(
+        self,
+        request: JudgeCompatibilityRequest,
+        *,
+        author_connection: ResolvedConnection | None = None,
+        difficulty_connection: ResolvedConnection | None = None,
+        relevance_connection: ResolvedConnection | None = None,
+    ) -> JobRuntime:
+        configured_judge = self._configured_judge()
+        return JobRuntime.prepare(
+            request,
+            profile_lookup=self._profile,
+            executor=self._executor,
+            author_connection=author_connection,
+            difficulty_connection=difficulty_connection,
+            relevance_connection=relevance_connection,
+            judge_default=(
+                ResolvedConnection.for_judge(
+                    provider=configured_judge.provider, model=configured_judge.model
+                )
+                if configured_judge is not None
+                else None
+            ),
+        )
+
+    async def _apply_judge_compatibility(self, runtime: JobRuntime) -> JudgeCompatibilityResponse:
+        fallback = ResolvedConnection.for_judge(
+            provider=self.settings.decision_fallback_provider,
+            model=self.settings.decision_fallback_model,
+        )
+        difficulty, relevance = await asyncio.gather(
+            self._judge_probe.resolve("difficulty", runtime.difficulty, fallback),
+            self._judge_probe.resolve("relevance", runtime.relevance, fallback),
+        )
+        runtime.decision_fallback = fallback
+        if difficulty.status == "fallback":
+            runtime.difficulty = fallback
+        if relevance.status == "fallback":
+            runtime.relevance = fallback
+        return JudgeCompatibilityResponse(difficulty=difficulty, relevance=relevance)
+
+    async def judge_compatibility(
+        self,
+        request: JudgeCompatibilityRequest,
+        *,
+        author_connection: ResolvedConnection | None = None,
+        difficulty_connection: ResolvedConnection | None = None,
+        relevance_connection: ResolvedConnection | None = None,
+    ) -> JudgeCompatibilityResponse:
+        """Check the same resolved roles a new job would use."""
+        runtime = self._prepare_runtime(
+            request,
+            author_connection=author_connection,
+            difficulty_connection=difficulty_connection,
+            relevance_connection=relevance_connection,
+        )
+        return await self._apply_judge_compatibility(runtime)
+
     async def submit(
         self,
         owner_id: UUID,
@@ -189,24 +274,13 @@ class AiAuthoringService:
     ) -> StoredJob:
         """Admit and persist one queued authoring job."""
         domain_request = _domain_request(request)
-        configured_judge = self._configured_judge()
-        judge_default = (
-            ResolvedConnection.for_judge(
-                provider=configured_judge.provider,
-                model=configured_judge.model,
-            )
-            if configured_judge is not None
-            else None
-        )
-        runtime = JobRuntime.prepare(
+        runtime = self._prepare_runtime(
             request,
-            profile_lookup=self._profile,
-            executor=self._executor,
             author_connection=author_connection,
             difficulty_connection=difficulty_connection,
             relevance_connection=relevance_connection,
-            judge_default=judge_default,
         )
+        await self._apply_judge_compatibility(runtime)
         author = runtime.author
         provider = author.selection.provider
         model = author.model
@@ -266,7 +340,7 @@ class AiAuthoringService:
     async def review(self, owner_id: UUID, job_id: UUID) -> AuthoringReviewResponse:
         """Return sanitized evidence sufficient for an educator decision."""
         job = await self.get_job(owner_id, job_id)
-        domain = _require_domain(job.request.domain)
+        read_only = not supports_domain(job.request.domain)
         report: AuthoringResult | None = None
         artifact: ValidatedTemplateArtifact | None = None
         if job.artifact_sha256 and job.artifact_id:
@@ -278,7 +352,7 @@ class AiAuthoringService:
             )
             job = evidence.job
             report = evidence.report
-            artifact = _validated_artifact(domain, evidence.artifact_bytes)
+            artifact = evidence.artifact
         elif job.state in {"completed", "failed"}:
             try:
                 report = await self._call_store(self.store.read_report, job_id, owner_id=owner_id)
@@ -290,29 +364,35 @@ class AiAuthoringService:
         ]
         checks = attempts[-1].checks if attempts else []
         candidate = attempts[-1].candidate if attempts else None
-        review = (
-            for_artifact(domain, artifact).review_view(artifact) if artifact is not None else None
-        )
-        template = (
-            ReviewTemplate(
+        review_warnings: list[str] = []
+        template = None
+        limits = None
+        if artifact is not None and read_only:
+            template = _stored_template_view(artifact)
+            with suppress(ValidationError):
+                limits = _limits(_candidate(getattr(artifact, "validation", None)))
+        elif artifact is not None:
+            domain = _require_domain(job.request.domain)
+            review = for_artifact(domain, artifact).review_view(artifact)
+            template = ReviewTemplate(
                 template_id=review.template_id,
                 candidate=review.candidate,
                 case_previews=review.case_previews,
                 language=review.language,
             )
-            if review is not None
-            else None
-        )
-        limits = _limits(review.limits) if review is not None else None
+            limits = _limits(review.limits)
+            review_warnings = review.warnings
         summary = job.result
         return AuthoringReviewResponse(
             job_id=job.job_id,
             state=job.state,
             domain=job.request.domain,
+            read_only=read_only,
             artifact_id=job.artifact_id,
             artifact_sha256=job.artifact_sha256,
             library_revision=job.library_revision,
             request=AuthoringRequestView.model_validate(job.request.model_dump()),
+            requires_wording_review=not read_only and requires_wording_review(artifact),
             template=template,
             checks=checks,
             attempts=attempts,
@@ -324,7 +404,7 @@ class AiAuthoringService:
             relevance=summary.relevance if summary else None,
             warnings=list(
                 dict.fromkeys(
-                    [*(summary.warnings if summary else []), *(review.warnings if review else [])]
+                    [*(summary.warnings if summary else []), *review_warnings]
                 )
             ),
             approval=self._approval_view(job.approval),
@@ -340,7 +420,19 @@ class AiAuthoringService:
             requirement=EvidenceRequirement.REUSABLE,
         )
         job = evidence.job
-        question = self._generate(evidence.artifact, _require_domain(job.request.domain), seed)
+        try:
+            async with asyncio.timeout(_EXPANSION_TIMEOUT_SECONDS):
+                question = await asyncio.get_running_loop().run_in_executor(
+                    _EXPANSION_EXECUTOR,
+                    self._generate,
+                    evidence.artifact,
+                    _require_domain(job.request.domain),
+                    seed,
+                )
+        except TimeoutError as exc:
+            raise AuthoringGenerationUnavailable(
+                "The question checker did not respond in time. Try again shortly."
+            ) from exc
         if job.artifact_id is None or job.artifact_sha256 is None:
             raise AuthoringConflict("The validated artifact is unavailable.")
         return PreviewResponse(
@@ -359,13 +451,18 @@ class AiAuthoringService:
         request: ApprovalRequest,
     ) -> ApprovalResponse:
         """Persist the current decision when the exact artifact is usable."""
-        await self._call_store(
+        evidence = await self._call_store(
             self.store.read_evidence,
             job_id,
             owner_id=owner_id,
             requirement=EvidenceRequirement.REUSABLE,
             expected_artifact_sha256=request.artifact_sha256,
         )
+        needs_wording_confirmation = request.decision == "approved" and requires_wording_review(
+            evidence.artifact
+        )
+        if needs_wording_confirmation and not request.wording_reviewed:
+            raise AuthoringValidationError("Review the question wording before approving.")
         approval = ApprovalRecord(
             decision=request.decision,
             artifact_sha256=request.artifact_sha256,
@@ -373,6 +470,7 @@ class AiAuthoringService:
             reviewer=str(owner_id),
             note=request.note,
             decided_at=_now(),
+            wording_reviewed=needs_wording_confirmation,
         )
         updated = await self._call_store(self.store.save_approval, job_id, approval)
         view = self._approval_view(updated.approval)
@@ -398,20 +496,12 @@ class AiAuthoringService:
             expected_artifact_sha256=request.artifact_sha256,
         )
         job = evidence.job
-        artifact = evidence.artifact
-        domain = _require_domain(job.request.domain)
-
-        questions: list[dict[str, Any]] = []
-        warnings: list[str] = []
-        for offset in range(request.quantity):
-            seed = request.seed + offset
-            try:
-                questions.append(self._generate_raw(artifact, domain, seed))
-            except (ValidationError, ValueError):
-                warnings.append(
-                    f"Seed {seed} did not produce a usable question from the "
-                    "finite template domain."
-                )
+        questions, warnings = await self._generate_batch(
+            evidence.artifact,
+            _require_domain(job.request.domain),
+            request.seed,
+            request.quantity,
+        )
         fingerprints = {
             json.dumps(_without_seed(question), sort_keys=True) for question in questions
         }
@@ -463,6 +553,7 @@ class AiAuthoringService:
         return AuthoringJobStatusResponse(
             job_id=job.job_id,
             state=job.state,
+            read_only=not supports_domain(job.request.domain),
             progress=job.progress,
             result=job.result,
             error=job.error,
@@ -477,6 +568,7 @@ class AiAuthoringService:
             job_id=job.job_id,
             domain=job.request.domain,
             state=job.state,
+            read_only=not supports_domain(job.request.domain),
             result_status=job.result.status if job.result is not None else None,
             created_at=job.created_at,
             started_at=job.started_at,
@@ -496,7 +588,12 @@ class AiAuthoringService:
         artifact: ValidatedTemplateArtifact, domain: DomainModule, seed: int
     ) -> dict[str, Any]:
         domain = for_artifact(domain, artifact)
-        result = TemplateApplication().generate_question(artifact, domain=domain, seed=seed)
+        try:
+            result = TemplateApplication().generate_question(artifact, domain=domain, seed=seed)
+        except GenerationWorkerUnavailable as exc:
+            raise AuthoringGenerationUnavailable(
+                "The question checker is unavailable. Try again shortly."
+            ) from exc
         question = domain.question_model.model_validate(result)
         return cast(dict[str, Any], question.model_dump(mode="json"))
 
@@ -505,11 +602,62 @@ class AiAuthoringService:
         cls, artifact: ValidatedTemplateArtifact, domain: DomainModule, seed: int
     ) -> dict[str, Any]:
         try:
-            return cls._generate_raw(artifact, domain, seed)
+            selected = for_artifact(domain, artifact)
+            preview = getattr(selected, "preview_question", None)
+            if preview is not None:
+                model = getattr(selected, "preview_question_model", selected.question_model)
+                result = preview(artifact, seed=seed)
+                data = result.model_dump() if isinstance(result, BaseModel) else result
+                question = model.model_validate(data)
+                payload = cast(dict[str, Any], question.model_dump(mode="json"))
+                if requires_wording_review(artifact) and not payload.get("calculation_review"):
+                    raise ValueError("A wording review preview requires a checked calculation.")
+                return payload
+            return cls._generate_raw(artifact, selected, seed)
+        except GenerationWorkerUnavailable as exc:
+            raise AuthoringGenerationUnavailable(
+                "The question checker is unavailable. Try again shortly."
+            ) from exc
         except (ValidationError, ValueError) as exc:
             raise AuthoringConflict(
                 "The artifact could not produce a question for this seed."
             ) from exc
+
+    @classmethod
+    async def _generate_batch(
+        cls,
+        artifact: ValidatedTemplateArtifact,
+        domain: DomainModule,
+        base_seed: int,
+        quantity: int,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        questions: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        completed_seeds = 0
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout(_EXPANSION_TIMEOUT_SECONDS):
+                for seed in range(base_seed, base_seed + quantity):
+                    try:
+                        question = await loop.run_in_executor(
+                            _EXPANSION_EXECUTOR, cls._generate_raw, artifact, domain, seed
+                        )
+                    except (ValidationError, ValueError):
+                        warnings.append(
+                            f"Seed {seed} did not produce a usable question from the "
+                            "finite template domain."
+                        )
+                    else:
+                        questions.append(question)
+                    completed_seeds += 1
+        except TimeoutError as exc:
+            if not questions:
+                raise AuthoringGenerationUnavailable(_BATCH_TIMEOUT_DETAIL) from exc
+            warnings.append(
+                f"The batch reached the server time limit after {completed_seeds} of "
+                f"{quantity} seeds. Try a smaller batch for the remaining seeds."
+            )
+        return questions, warnings
 
     @staticmethod
     def _project_attempt(attempt: GenerationAttempt) -> ReviewAttempt:
@@ -532,6 +680,7 @@ class AiAuthoringService:
             reviewer=approval.reviewer,
             note=approval.note,
             decided_at=approval.decided_at,
+            wording_reviewed=approval.wording_reviewed,
         )
 
 
@@ -563,6 +712,8 @@ def _project_check(execution: Any) -> ReviewCheck:
 
 def _domain_request(request: SubmitAuthoringJobRequest) -> Any:
     """Validate the portable request fields through the selected domain."""
+    if not supports_domain(request.domain):
+        raise AuthoringValidationError("The selected subject is unavailable for authoring.")
     try:
         domain = create_domain(request.domain)
         return domain.request_model.model_validate(
@@ -584,34 +735,15 @@ def _require_domain(name: str) -> DomainModule:
         raise AuthoringConflict("The domain for this authoring job is not available.") from exc
 
 
-def _validated_artifact(domain: DomainModule, artifact_bytes: bytes) -> ValidatedTemplateArtifact:
-    try:
-        return load_artifact(domain, artifact_bytes)
-    except (ValidationError, ValueError) as exc:
-        raise AuthoringConflict("The stored artifact is not usable.") from exc
-
-
-def _template_view(
-    artifact: ValidatedTemplateArtifact | None, domain: DomainModule
-) -> ReviewTemplate | None:
-    if artifact is None:
+def _stored_template_view(artifact: ValidatedTemplateArtifact) -> ReviewTemplate | None:
+    """Read the saved candidate without loading an unavailable subject checker."""
+    candidate = _candidate(getattr(artifact, "template", None))
+    if candidate is None:
         return None
-    template = getattr(artifact, "template", None)
-    template_id = getattr(template, "template_id", None)
-    candidate = _candidate(template)
-    if template_id is None or candidate is None:
+    template_id = candidate.get("template_id")
+    if not isinstance(template_id, str):
         return None
-    return ReviewTemplate(
-        template_id=template_id,
-        candidate=candidate,
-        language=_template_language(domain),
-    )
-
-
-def _template_language(domain: DomainModule) -> str | None:
-    """Read the optional review label without requiring it from older domains."""
-    field = "template_language"
-    return getattr(domain, field, None)
+    return ReviewTemplate(template_id=template_id, candidate=candidate)
 
 
 _LIMIT_FIELDS = (
